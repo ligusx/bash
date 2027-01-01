@@ -15,6 +15,10 @@ set -e
 #    ./backup_restore.sh
 #    默认备份 /storage/emulated/0/Download 目录
 #
+#    【新增】若脚本所在目录存在 checksums.sha256 或 checksums.md5，
+#    则无需任何参数，直接执行解密还原流程（自动定位备份前缀）。
+#    也可配合 -to 指定恢复目录，如: ./backup -to /path/to/restore
+#
 # 2. 执行备份（交互式输入密码）:
 #    ./backup_restore.sh -pwd
 #
@@ -62,7 +66,7 @@ set -e
 # ---- 文件头混淆说明 ----
 #   - 备份文件的 001 分割文件（或未分割的单文件）的 OpenSSL 头 (Salted__)
 #     会被替换为 ZIP 文件头（\x50\x4B\x03\x04...）
-#   - 原始 16 字节 OpenSSL 头 + 8 字节偏移量 + 4 字节标记 "OBFS" 
+#   - 原始 16 字节 OpenSSL 头 + 8 字节偏移量 + 4 字节标记 "OBFS"
 #     共 28 字节嵌入文件末尾
 #   - 还原时自动检测尾部 "OBFS" 标记并恢复原始文件头
 #   - 混淆状态不影响校验（校验在混淆后生成，还原前校验）
@@ -428,18 +432,15 @@ cleanup() {
     fi
     
     # 清理还原过程中产生的临时文件
-    # 更安全的做法：删除脚本自己创建的特定目录
     if [ -n "${TEMP_DIR_FOR_SCRIPT:-}" ] && [ -d "$TEMP_DIR_FOR_SCRIPT" ]; then
         rm -rf "${TEMP_DIR_FOR_SCRIPT:?}" 2>/dev/null
     fi
     if [ -d "$TEMP_DIR" ]; then
-        # 只删除与本次备份相关的临时目录，避免影响其他进程
         find "$TEMP_DIR" -maxdepth 1 -name "${backup_name:-__nonexistent__}*" -delete 2>/dev/null
     fi
     
-    # 安全清除密码（尽力而为，bash层面效果有限）
+    # 安全清除密码（尽力而为）
     if [ -n "${PASSWORD:-}" ]; then
-        # 覆写变量内容
         PASSWORD=$(head -c "${#PASSWORD}" /dev/urandom 2>/dev/null | tr -dc '[:print:]')
         PASSWORD=""
         unset PASSWORD
@@ -463,6 +464,10 @@ show_examples() {
     echo "示例命令:"
     echo "1. 执行备份（使用默认密码）:"
     echo "   $0"
+    echo ""
+    echo "1b. 无参数自动解密还原（脚本所在目录存在 checksums.md5/sha256 时）:"
+    echo "   $0"
+    echo "   （也可配合 -to 指定恢复目录，如: $0 -to /path/to/restore）"
     echo ""
     echo "2. 执行备份（交互式输入密码）:"
     echo "   $0 -pwd"
@@ -496,7 +501,7 @@ show_examples() {
     echo "  - 密码绝不会出现在命令行历史或进程列表中"
     echo ""
     echo "文件头混淆说明:"
-    echo "  - 001文件(或单文件)的OpenSSL头(Salted__)会被替换为JPEG头"
+    echo "  - 001文件(或单文件)的OpenSSL头(Salted__)会被替换为ZIP头"
     echo "  - 原始16字节头+偏移量嵌在文件末尾(28字节尾部)"
     echo "  - 还原时自动检测并恢复原始头"
     echo "  - 可通过 OBFUSCATE_HEADER 变量开关此功能"
@@ -507,6 +512,7 @@ show_examples() {
 show_usage() {
     echo "用法:"
     echo "  $0 [-h] [-list] [-r 备份路径/序号] [-to 恢复路径] [-up 目录] [-del 序号] [-sd 目录] [-pwd]"
+    echo "  $0 [-to 恢复路径] [-pwd]    # 在含 checksums.md5/sha256 的备份目录内无 -r 直接解密"
     show_examples
     exit 1
 }
@@ -528,7 +534,6 @@ handle_password_option() {
     done
     
     if [ "$use_interactive" = true ]; then
-        # 直接调用交互式输入函数，该函数自己会显示提示信息
         PASSWORD=$(get_password_interactively)
     else
         echo "[*] 使用默认密码"
@@ -536,11 +541,9 @@ handle_password_option() {
 }
 
 get_backup_list() {
-    # 使用临时文件存储备份列表
     local_backups_file=$(create_secure_tempfile)
     yun_backups_file=$(create_secure_tempfile)
     
-    # 本地备份（显示所有目录）
     if [ -d "$BACKUP_DIR" ]; then
         find "$BACKUP_DIR" -maxdepth 1 -type d | grep -v "/backups$" | grep -v "$TEMP_DIR" | sort -r | while IFS= read -r dir; do
             dirname=$(basename "$dir")
@@ -550,7 +553,6 @@ get_backup_list() {
         done
     fi
     
-    # 网盘备份（仅在配置可用时显示）
     if check_rclone_available; then
         rclone lsf "$RCLONE_REMOTE:$RCLONE_PATH" --dirs-only --max-depth 1 2>/dev/null | sort -r | while IFS= read -r dir; do
             info=$(rclone size "$RCLONE_REMOTE:${RCLONE_PATH%/}/${dir}" --json 2>/dev/null)
@@ -560,7 +562,6 @@ get_backup_list() {
         done
     fi
     
-    # 读取到变量
     local_backups=$(cat "$local_backups_file" 2>/dev/null)
     yun_backups=$(cat "$yun_backups_file" 2>/dev/null)
 }
@@ -569,25 +570,21 @@ get_backup_list() {
 show_backup_list() {
     get_backup_list
     
-    # 合并本地和网盘备份列表并统一编号
     local all_backups=""
     local counter=1
     
-    # 先处理本地备份
     if [ -n "$local_backups" ]; then
         all_backups="${all_backups}LOCAL_START\n${local_backups}\nLOCAL_END\n"
     else
         all_backups="${all_backups}LOCAL_START\nLOCAL_END\n"
     fi
     
-    # 再处理网盘备份
     if [ -n "$yun_backups" ]; then
         all_backups="${all_backups}YUN_START\n${yun_backups}\nYUN_END\n"
     else
         all_backups="${all_backups}YUN_START\nYUN_END\n"
     fi
     
-    # 显示本地备份
     echo "本地备份列表 (${BACKUP_DIR}):"
     echo "----------------------------------------"
     local local_section=false
@@ -595,23 +592,13 @@ show_backup_list() {
     
     while IFS= read -r line; do
         case "$line" in
-            "LOCAL_START")
-                local_section=true
-                continue
-                ;;
+            "LOCAL_START") local_section=true; continue ;;
             "LOCAL_END")
                 local_section=false
-                if [ "$has_local" = false ]; then
-                    echo "没有找到本地备份"
-                fi
+                if [ "$has_local" = false ]; then echo "没有找到本地备份"; fi
                 continue
                 ;;
-            "YUN_START")
-                continue
-                ;;
-            "YUN_END")
-                continue
-                ;;
+            "YUN_START"|"YUN_END") continue ;;
         esac
         
         if [ "$local_section" = true ] && [ -n "$line" ]; then
@@ -629,7 +616,6 @@ EOF
     echo "或使用序号: $0 -r 1 [-to /custom/path]"
     echo
 
-    # 显示网盘备份
     echo "网盘备份列表 (${RCLONE_REMOTE}:${RCLONE_PATH}):"
     echo "----------------------------------------"
     if check_rclone_available; then
@@ -638,18 +624,11 @@ EOF
         
         while IFS= read -r line; do
             case "$line" in
-                "LOCAL_START"|"LOCAL_END")
-                    continue
-                    ;;
-                "YUN_START")
-                    yun_section=true
-                    continue
-                    ;;
+                "LOCAL_START"|"LOCAL_END") continue ;;
+                "YUN_START") yun_section=true; continue ;;
                 "YUN_END")
                     yun_section=false
-                    if [ "$has_yun" = false ]; then
-                        echo "没有找到网盘备份"
-                    fi
+                    if [ "$has_yun" = false ]; then echo "没有找到网盘备份"; fi
                     continue
                     ;;
             esac
@@ -675,10 +654,8 @@ get_backup_by_index() {
     local index="$1"
     get_backup_list
     
-    # 构建统一的备份列表数组
     local all_backups_array=()
     
-    # 添加本地备份
     if [ -n "$local_backups" ]; then
         while IFS= read -r line; do
             [ -n "$line" ] && all_backups_array+=("$line")
@@ -687,7 +664,6 @@ $local_backups
 EOF
     fi
     
-    # 添加网盘备份
     if [ -n "$yun_backups" ]; then
         while IFS= read -r line; do
             [ -n "$line" ] && all_backups_array+=("$line")
@@ -699,11 +675,8 @@ EOF
     local total_count=${#all_backups_array[@]}
     
     if [ "$index" -gt 0 ] && [ "$index" -le "$total_count" ]; then
-        # 获取对应的备份项
         local backup_item="${all_backups_array[$((index-1))]}"
-        # 提取备份名称（第一列）
         local result=$(echo "$backup_item" | awk '{print $1}')
-        # 去除尾部的斜杠
         echo "${result%/}"
         return 0
     else
@@ -716,28 +689,22 @@ EOF
 determine_backup_location() {
     local backup_arg="$1"
     
-    # 如果是数字序号
     if echo "$backup_arg" | grep -q '^[0-9]\+$'; then
         backup_name=$(get_backup_by_index "$backup_arg")
         [ -z "$backup_name" ] && { echo "无效的序号: $backup_arg"; exit 1; }
-        
-        # 去除尾部的斜杠
         backup_name=$(echo "$backup_name" | sed 's:/$::')
 
-        # 检查是本地还是网盘
         if [ -d "${BACKUP_DIR}/${backup_name}" ]; then
             echo "local"
         else
             echo "yun"
         fi
     else
-        # 如果是完整路径
         if echo "$backup_arg" | grep -q "^${BACKUP_DIR}"; then
             echo "local"
         elif [ -f "$backup_arg" ] || [ -d "$backup_arg" ]; then
             echo "local"
         else
-            # 检查是否是网盘备份
             if check_rclone_available && rclone lsf "${RCLONE_REMOTE}:${RCLONE_PATH%/}/${backup_arg}" >/dev/null 2>&1; then
                 echo "yun"
             else
@@ -759,14 +726,12 @@ check_dependencies() {
         fi
     done
     
-    # 额外检查 coreutils 中的常用命令
     for cmd in md5sum sha256sum dd stat; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             missing="$missing $cmd"
         fi
     done
     
-    # 额外检查 findutils 中的 find 命令
     if ! command -v "find" >/dev/null 2>&1; then
         missing="$missing find"
     fi
@@ -774,47 +739,28 @@ check_dependencies() {
     if [ -n "$missing" ]; then
         echo "缺少依赖: $missing"
         
-        # ============================================================
-        # Termux 检测（必须在其他系统检测之前）
-        # ============================================================
         if [ -n "$TERMUX_VERSION" ] || [ -d "/data/data/com.termux" ] || [ -f "/data/data/com.termux/files/usr/bin/apt" ]; then
             echo "检测到 Termux 环境，使用 pkg 安装"
             pkg update -y && pkg upgrade -y pkg install zstd -y || {
                 echo "警告: pkg update 失败，尝试继续安装..."
             }
             
-            # Termux 特有的包名映射
             local termux_missing=""
             for dep in $missing; do
                 case "$dep" in
-                    tar)
-                        termux_missing="$termux_missing tar" ;;
-                    zstd)
-                        termux_missing="$termux_missing zstd" ;;
-                    pv)
-                        termux_missing="$termux_missing pv" ;;
-                    rclone)
-                        termux_missing="$termux_missing rclone" ;;
-                    jq)
-                        termux_missing="$termux_missing jq" ;;
-                    openssl)
-                        termux_missing="$termux_missing openssl-tool" ;;  # Termux 中包名不同
-                    xxd)
-                        termux_missing="$termux_missing vim" ;;  # xxd 包含在 vim 包中
-                    md5sum|sha256sum)
-                        termux_missing="$termux_missing coreutils" ;;
-                    dd)
-                        termux_missing="$termux_missing coreutils" ;;
-                    stat)
-                        termux_missing="$termux_missing coreutils" ;;
-                    find)
-                        termux_missing="$termux_missing findutils" ;;
-                    *)
-                        termux_missing="$termux_missing $dep" ;;
+                    tar) termux_missing="$termux_missing tar" ;;
+                    zstd) termux_missing="$termux_missing zstd" ;;
+                    pv) termux_missing="$termux_missing pv" ;;
+                    rclone) termux_missing="$termux_missing rclone" ;;
+                    jq) termux_missing="$termux_missing jq" ;;
+                    openssl) termux_missing="$termux_missing openssl-tool" ;;
+                    xxd) termux_missing="$termux_missing vim" ;;
+                    md5sum|sha256sum|dd|stat) termux_missing="$termux_missing coreutils" ;;
+                    find) termux_missing="$termux_missing findutils" ;;
+                    *) termux_missing="$termux_missing $dep" ;;
                 esac
             done
             
-            # 去重
             termux_missing=$(echo "$termux_missing" | tr ' ' '\n' | sort -u | tr '\n' ' ')
             
             echo "安装 Termux 包: $termux_missing"
@@ -824,57 +770,37 @@ check_dependencies() {
                 exit 1
             }
             echo "Termux 依赖安装完成"
-            #授予存储空间访问权限
             termux-setup-storage
             return 0
         
-        # ============================================================
-        # Alpine Linux
-        # ============================================================
         elif [ -f /etc/alpine-release ]; then
             echo "检测到 Alpine 系统，使用 apk 安装"
-            
-            # Alpine 包名映射（某些包名可能不同）
             local alpine_missing=""
             for dep in $missing; do
                 case "$dep" in
-                    md5sum|sha256sum)
-                        alpine_missing="$alpine_missing coreutils" ;;
-                    xxd)
-                        alpine_missing="$alpine_missing vim" ;;
-                    *)
-                        alpine_missing="$alpine_missing $dep" ;;
+                    md5sum|sha256sum) alpine_missing="$alpine_missing coreutils" ;;
+                    xxd) alpine_missing="$alpine_missing vim" ;;
+                    *) alpine_missing="$alpine_missing $dep" ;;
                 esac
             done
-            
             apk add --no-cache $alpine_missing || { 
                 echo "依赖安装失败!"; 
                 echo "请手动安装: apk add $alpine_missing"
                 exit 1; 
             }
         
-        # ============================================================
-        # Debian/Ubuntu
-        # ============================================================
         elif [ -f /etc/debian_version ]; then
             echo "检测到 Debian/Ubuntu 系统，使用 apt 安装"
             apt-get update -y
-            
-            # Debian/Ubuntu 包名映射
             local debian_missing=""
             for dep in $missing; do
                 case "$dep" in
-                    xxd)
-                        debian_missing="$debian_missing xxd" ;;
-                    md5sum|sha256sum|dd|stat)
-                        debian_missing="$debian_missing coreutils" ;;
-                    find)
-                        debian_missing="$debian_missing findutils" ;;
-                    *)
-                        debian_missing="$debian_missing $dep" ;;
+                    xxd) debian_missing="$debian_missing xxd" ;;
+                    md5sum|sha256sum|dd|stat) debian_missing="$debian_missing coreutils" ;;
+                    find) debian_missing="$debian_missing findutils" ;;
+                    *) debian_missing="$debian_missing $dep" ;;
                 esac
             done
-            
             apt-get install -y $debian_missing 2>/dev/null || {
                 apt-get install -y $missing coreutils findutils || { 
                     echo "依赖安装失败!"; 
@@ -882,102 +808,55 @@ check_dependencies() {
                 }
             }
         
-        # ============================================================
-        # RHEL/CentOS/Fedora
-        # ============================================================
         elif [ -f /etc/redhat-release ] || [ -f /etc/centos-release ] || [ -f /etc/fedora-release ]; then
-            # Fedora 包名映射
             local rhel_missing=""
             for dep in $missing; do
                 case "$dep" in
-                    xxd)
-                        rhel_missing="$rhel_missing vim-common" ;;
-                    md5sum|sha256sum|dd|stat)
-                        rhel_missing="$rhel_missing coreutils" ;;
-                    find)
-                        rhel_missing="$rhel_missing findutils" ;;
-                    *)
-                        rhel_missing="$rhel_missing $dep" ;;
+                    xxd) rhel_missing="$rhel_missing vim-common" ;;
+                    md5sum|sha256sum|dd|stat) rhel_missing="$rhel_missing coreutils" ;;
+                    find) rhel_missing="$rhel_missing findutils" ;;
+                    *) rhel_missing="$rhel_missing $dep" ;;
                 esac
             done
-            
             if command -v dnf >/dev/null 2>&1; then
                 echo "检测到 RHEL/CentOS/Fedora 系统，使用 dnf 安装"
-                dnf install -y $rhel_missing || { 
-                    echo "依赖安装失败!"; 
-                    exit 1; 
-                }
+                dnf install -y $rhel_missing || { echo "依赖安装失败!"; exit 1; }
             else
                 echo "检测到 RHEL/CentOS 系统，使用 yum 安装"
-                yum install -y $rhel_missing || { 
-                    echo "依赖安装失败!"; 
-                    exit 1; 
-                }
+                yum install -y $rhel_missing || { echo "依赖安装失败!"; exit 1; }
             fi
         
-        # ============================================================
-        # Arch Linux
-        # ============================================================
         elif [ -f /etc/arch-release ]; then
             echo "检测到 Arch Linux 系统，使用 pacman 安装"
-            
-            # Arch 包名映射
             local arch_missing=""
             for dep in $missing; do
                 case "$dep" in
-                    xxd)
-                        arch_missing="$arch_missing vim" ;;
-                    md5sum|sha256sum|dd|stat)
-                        arch_missing="$arch_missing coreutils" ;;
-                    find)
-                        arch_missing="$arch_missing findutils" ;;
-                    *)
-                        arch_missing="$arch_missing $dep" ;;
+                    xxd) arch_missing="$arch_missing vim" ;;
+                    md5sum|sha256sum|dd|stat) arch_missing="$arch_missing coreutils" ;;
+                    find) arch_missing="$arch_missing findutils" ;;
+                    *) arch_missing="$arch_missing $dep" ;;
                 esac
             done
-            
-            pacman -Sy --noconfirm $arch_missing || { 
-                echo "依赖安装失败!"; 
-                exit 1; 
-            }
+            pacman -Sy --noconfirm $arch_missing || { echo "依赖安装失败!"; exit 1; }
         
-        # ============================================================
-        # openSUSE
-        # ============================================================
         elif [ -f /etc/SuSE-release ] || [ -f /etc/openSUSE-release ]; then
             echo "检测到 openSUSE 系统，使用 zypper 安装"
-            
             local suse_missing=""
             for dep in $missing; do
                 case "$dep" in
-                    xxd)
-                        suse_missing="$suse_missing vim" ;;
-                    md5sum|sha256sum|dd|stat)
-                        suse_missing="$suse_missing coreutils" ;;
-                    find)
-                        suse_missing="$suse_missing findutils" ;;
-                    *)
-                        suse_missing="$suse_missing $dep" ;;
+                    xxd) suse_missing="$suse_missing vim" ;;
+                    md5sum|sha256sum|dd|stat) suse_missing="$suse_missing coreutils" ;;
+                    find) suse_missing="$suse_missing findutils" ;;
+                    *) suse_missing="$suse_missing $dep" ;;
                 esac
             done
-            
-            zypper install -y $suse_missing || { 
-                echo "依赖安装失败!"; 
-                exit 1; 
-            }
+            zypper install -y $suse_missing || { echo "依赖安装失败!"; exit 1; }
         
-        # ============================================================
-        # macOS (Homebrew)
-        # ============================================================
         elif [ "$(uname)" = "Darwin" ]; then
             echo "检测到 macOS 系统"
-            
             if command -v brew >/dev/null 2>&1; then
                 echo "使用 Homebrew 安装依赖"
-                brew install $missing || { 
-                    echo "依赖安装失败!"; 
-                    exit 1; 
-                }
+                brew install $missing || { echo "依赖安装失败!"; exit 1; }
             else
                 echo "未检测到 Homebrew，请先安装 Homebrew:"
                 echo "  /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
@@ -1006,7 +885,6 @@ check_dependencies() {
 check_rclone_config() {
     local config_file=""
     
-    # 检查可能的配置文件位置
     if [ -f "$HOME/.config/rclone/rclone.conf" ]; then
         config_file="$HOME/.config/rclone/rclone.conf"
     elif [ -f "/root/.config/rclone/rclone.conf" ]; then
@@ -1014,7 +892,6 @@ check_rclone_config() {
     fi
     
     if [ -z "$config_file" ]; then
-        # 配置文件不存在，提示用户配置
         echo "[!] rclone 配置文件不存在"
         echo ">>> 10 秒内按 Enter 进入 rclone 配置向导，否则自动跳过并继续 <<<"
 
@@ -1022,8 +899,6 @@ check_rclone_config() {
             echo "[*] 启动 rclone 配置向导..."
             rclone config
             echo "[+] rclone 配置完成"
-            
-            # 检查配置是否成功
             if check_rclone_available; then
                 echo "[+] 网盘配置成功，网盘功能可用"
             else
@@ -1033,7 +908,6 @@ check_rclone_config() {
             echo "[!] 超时未选择，跳过 rclone 配置，网盘功能不可用"
         fi
     else
-        # 配置文件存在，检查是否有远程配置
         if check_rclone_available; then
             echo "[+] 已检测到 rclone 配置: ${RCLONE_REMOTE}"
         else
@@ -1050,22 +924,16 @@ split_from_stdin() {
     
     local clean_prefix="${output_prefix%.aes}"
     
-    # 清除可能存在的旧分割文件
     rm -f "${clean_prefix}."[0-9][0-9][0-9]"${suffix}"
     rm -f "${clean_prefix}${suffix}"
     
-    # 使用 split 命令从 stdin 读取数据
-    # 创建临时目录用于 --filter 输出
     local split_tmp_dir="${TEMP_DIR}/split_$$"
     mkdir -p "$split_tmp_dir"
     
-    # split 从 stdin 读取，--filter 为每个分块执行命令
-    # $FILE 是 split 内置变量，代表当前分块的文件名（不含后缀）
     split -b "$chunk_size" -d -a 3 --numeric-suffixes=1 \
         --filter="cat > ${split_tmp_dir}/\${FILE}${suffix}" \
         - "${clean_prefix##*/}."
     
-    # 移动文件到目标位置
     local file_count=0
     for f in "${split_tmp_dir}/"*"${suffix}"; do
         [ -f "$f" ] || continue
@@ -1074,12 +942,6 @@ split_from_stdin() {
         file_count=$((file_count + 1))
     done
     rmdir "$split_tmp_dir" 2>/dev/null
-    
-    # 如果只有一个文件，重命名为单文件格式
-    if [ "$file_count" -eq 1 ]; then
-        local single_file=$(ls -1 "$(dirname "$clean_prefix")"/*"${suffix}" 2>/dev/null | head -1)
-        # 已经是正确的命名格式，无需重命名
-    fi
     
     echo "已分割为 ${file_count} 个文件"
     return 0
@@ -1093,7 +955,6 @@ verify_split_files() {
     
     echo "正在校验分割文件..."
     
-    # 检查校验文件是否存在
     if [ ! -f "$backup_dir/checksums.md5" ]; then
         echo "警告: 找不到MD5校验文件，跳过MD5校验"
     else
@@ -1117,7 +978,6 @@ verify_split_files() {
         rm -f "$md5_result_file"
     fi
     
-    # SHA256校验
     if [ ! -f "$backup_dir/checksums.sha256" ]; then
         echo "警告: 找不到SHA256校验文件，跳过SHA256校验"
     else
@@ -1150,10 +1010,8 @@ compare_and_download() {
     local remote_dir="$1"
     local local_dir="$2"
     
-    # 获取远程文件列表
     remote_files=$(rclone lsf "${RCLONE_REMOTE}:${RCLONE_PATH%/}/${remote_dir}" --files-only --format "p" 2>/dev/null)
     
-    # 检查本地文件
     missing_files=""
     for file in $remote_files; do
         if [ ! -f "${local_dir}/${file}" ]; then
@@ -1161,7 +1019,6 @@ compare_and_download() {
         fi
     done
     
-    # 如果有缺失文件，只下载缺失的文件
     if [ -n "$missing_files" ]; then
         echo "发现 $(echo "$missing_files" | wc -w) 个文件需要下载..."
         for file in $missing_files; do
@@ -1189,20 +1046,13 @@ perform_backup() {
     backup_folder="${BACKUP_DIR}/${backup_name}"
     mkdir -p "$backup_folder"
     
-    # ============================================================
-    # 管道模式：压缩 -> 加密 -> 分割（零中间文件）
-    # 数据流: tar -> pv(可选) -> zstd -> openssl -> split -> 分片文件
-    # 密码通过临时文件描述符传递，绝不进入管道数据流
-    # ============================================================
     echo "正在执行 压缩 -> 加密 -> 分割..."
     echo "  目标: $target_dir"
     echo "  输出: $backup_folder"
     
-    # 构建加密文件的基础名（用于分割函数的输出前缀）
     local enc_file_base="${backup_folder}/${backup_name}"
     local enc_file="${enc_file_base}.aes"
     
-    # 使用增强的安全密码文件创建（优先使用 /dev/shm 内存文件系统）
     local password_file=""
     if [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
         password_file=$(mktemp -p /dev/shm .backup_pass_XXXXXXXXXX) || {
@@ -1216,43 +1066,30 @@ perform_backup() {
         }
     fi
     
-    # 原子化写入密码并设置严格权限
     (umask 077 && printf '%s' "$PASSWORD" > "$password_file") || {
         rm -f "$password_file"
         echo "错误: 写入密码文件失败"
         return 1
     }
     
-    # 一条管道完成所有操作
-    # 步骤1: tar 打包
     tar -cf - -C "$(dirname "$target_dir")" "$(basename "$target_dir")" \
         2>/dev/null | \
-    # 步骤2: 可选的限速（pv）
     { command -v pv >/dev/null 2>&1 && pv -q -L "$COMPRESS_SPEED" 2>/dev/null || cat; } | \
-    # 步骤3: zstd 压缩
     zstd -"$ZSTD_LEVEL" -q -c | \
-    # 步骤4: openssl 加密（密码通过文件描述符传递，不进入数据流）
     openssl enc -${CIPHER_ALG} -pbkdf2 -iter ${PBKDF2_ITER} \
         -pass file:"$password_file" -e 2>/dev/null | \
-    # 步骤5: 分割为分片文件
     split_from_stdin "$enc_file" "$SPLIT_SIZE" "$SPLIT_SUFFIX"
     
-    # 检查管道执行状态（使用 PIPESTATUS 数组）
     local pipe_status=("${PIPESTATUS[@]}")
     
-    # 立即安全销毁密码文件（多重覆写 + 删除）
     if [ -n "$password_file" ] && [ -f "$password_file" ]; then
         local pass_size=$(wc -c < "$password_file" 2>/dev/null || echo 256)
-        # 用随机数据覆写
         dd if=/dev/urandom of="$password_file" bs=1 count="$pass_size" conv=notrunc 2>/dev/null
-        # 用零覆写
         dd if=/dev/zero of="$password_file" bs=1 count="$pass_size" conv=notrunc 2>/dev/null
-        # 强制同步（仅在非 tmpfs 时有效）
         [ "${password_file#/dev/shm}" = "$password_file" ] && sync 2>/dev/null
         rm -f "$password_file"
     fi
     
-    # 检查各个阶段的退出码
     if [ "${pipe_status[0]}" -ne 0 ]; then
         echo "错误: tar 打包失败!"
         return 1
@@ -1270,23 +1107,17 @@ perform_backup() {
     
     echo "备份流程完成"
     
-    # ============================================================
-    # 001文件头混淆（偏移量存储方案）
-    # ============================================================
     if [ "$OBFUSCATE_HEADER" = "true" ]; then
-        # 确定分片文件的前缀
         local clean_prefix="${enc_file%.aes}"
         local file_001="${clean_prefix}.001${SPLIT_SUFFIX}"
         
         if [ -f "$file_001" ]; then
-            # 有分片，混淆001
             echo "[混淆] 检测到分片文件，正在混淆 001 文件头..."
             obfuscate_001_header "$file_001" || {
                 echo "错误: 001文件头混淆失败!"
                 return 1
             }
         else
-            # 没有分片（文件小于分割大小），检查单文件
             local single_file="${clean_prefix}${SPLIT_SUFFIX}"
             if [ -f "$single_file" ]; then
                 echo "[混淆] 文件未分割，直接混淆单文件头..."
@@ -1303,9 +1134,6 @@ perform_backup() {
         echo "[混淆] 文件头混淆已禁用 (OBFUSCATE_HEADER=false)"
     fi
     
-    # ============================================================
-    # 校验文件（针对混淆后的文件生成校验和）
-    # ============================================================
     echo "正在创建校验文件..."
     ( cd "$backup_folder" && \
       rm -f checksums.md5 checksums.sha256 && \
@@ -1318,9 +1146,6 @@ perform_backup() {
     
     echo "校验文件创建完成"
     
-    # ============================================================
-    # 复制脚本自身到备份目录
-    # ============================================================
     local script_path
     script_path=$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")
     if [ -f "$script_path" ]; then
@@ -1328,11 +1153,7 @@ perform_backup() {
             echo "[*] 已将备份脚本复制到备份目录" || \
             echo "[!] 复制备份脚本到备份目录失败"
     fi
-    # ============================================================
 	
-    # ============================================================
-    # 如果指定了上传，则上传到网盘
-    # ============================================================
     if [ "$upload_after_backup" = "true" ]; then
         if check_rclone_available; then
             echo "正在上传到网盘..."
@@ -1347,16 +1168,12 @@ perform_backup() {
         fi
     fi
     
-    # ============================================================
-    # 清理旧备份（仅清理带配置前缀的）
-    # ============================================================
     echo "清理旧备份（保留最新${KEEP_LATEST}份，仅处理${BACKUP_PREFIX}前缀）..."
     find "$BACKUP_DIR" -maxdepth 1 -type d -name "${BACKUP_PREFIX}*" | \
     grep -v "${backup_name}" | grep -v "$TEMP_DIR" | sort -r | \
     awk -v keep="$KEEP_LATEST" 'NR > keep {print $0}' | \
     while read -r dir; do rm -rf "$dir"; done
 
-    # 网盘清理（仅在配置可用时）
     if check_rclone_available; then
         echo "清理网盘旧备份..."
         rclone lsd "${RCLONE_REMOTE}:${RCLONE_PATH}" 2>/dev/null | \
@@ -1379,7 +1196,6 @@ manual_upload() {
     local dir_to_backup="$1"
     [ ! -d "$dir_to_backup" ] && { echo "目录不存在: $dir_to_backup"; exit 1; }
     
-    # 检查网盘配置
     if ! check_rclone_available; then
         echo "错误: 网盘未配置，无法上传"
         echo "请先运行 'rclone config' 配置远程存储"
@@ -1388,7 +1204,6 @@ manual_upload() {
     
     echo "开始手动上传目录: $dir_to_backup (密码: 已设置)"
     
-    # 使用目录名作为备份名
     local dir_name=$(basename "$dir_to_backup")
     timestamp=$(date +"%Y%m%d_%H%M%S")
     backup_name="${dir_name}_${timestamp}"
@@ -1404,7 +1219,6 @@ backup_specific_directory() {
     local upload_after_backup="$2"
     [ ! -d "$dir_to_backup" ] && { echo "目录不存在: $dir_to_backup"; exit 1; }
     
-    # 如果要求上传，检查网盘配置
     if [ "$upload_after_backup" = "true" ]; then
         if ! check_rclone_available; then
             echo "错误: 网盘未配置，无法上传"
@@ -1415,7 +1229,6 @@ backup_specific_directory() {
     
     echo "开始备份指定目录: $dir_to_backup (密码: 已设置)"
     
-    # 使用目录名作为备份名
     local dir_name=$(basename "$dir_to_backup")
     timestamp=$(date +"%Y%m%d_%H%M%S")
     backup_name="${dir_name}_${timestamp}"
@@ -1429,18 +1242,12 @@ backup_specific_directory() {
 delete_backup() {
     local arg="$1"
     
-    # 安全检查：防止路径穿越和空变量
-    if [ -z "$arg" ] || \
-       [[ "$arg" == *".."* ]]; then
+    if [ -z "$arg" ] || [[ "$arg" == *".."* ]]; then
         echo "错误: 参数包含不安全的字符: $arg"
         exit 1
     fi
     
-    # ============================================================
-    # 判断是数字序号还是路径
-    # ============================================================
     if echo "$arg" | grep -q '^[0-9]\+$'; then
-        # ---- 数字序号：走原有逻辑 ----
         backup_name=$(get_backup_by_index "$arg")
         [ -z "$backup_name" ] && { echo "无效的序号: $arg"; exit 1; }
         echo "通过序号 $arg 定位备份: $backup_name"
@@ -1462,9 +1269,6 @@ delete_backup() {
         fi
         
     elif [ -d "$arg" ]; then
-        # ---- 目录路径：加多重安全检查 ----
-        
-        # 1. 禁止删除危险目录
         local dangerous_dirs="/ /root /home /etc /bin /sbin /usr /var /tmp /dev /proc /sys /storage /storage/emulated /storage/emulated/0 /data"
         for dangerous in $dangerous_dirs; do
             if [ "$(realpath "$arg" 2>/dev/null || echo "$arg")" = "$dangerous" ]; then
@@ -1473,14 +1277,12 @@ delete_backup() {
             fi
         done
         
-        # 2. 判断目录名是否符合备份格式
         local dir_name=$(basename "$arg")
         local is_backup_format=false
         if echo "$dir_name" | grep -qE "^(${BACKUP_PREFIX})?.*[0-9]{8}_[0-9]{6}"; then
             is_backup_format=true
         fi
         
-        # 3. 非备份格式需要手动确认
         if [ "$is_backup_format" = false ]; then
             echo "========================================"
             echo "警告: 该目录不是标准备份格式"
@@ -1494,12 +1296,10 @@ delete_backup() {
             fi
         fi
         
-        # 执行删除
         echo "正在删除目录: $arg"
         rm -rf "${arg:?}" || { echo "删除失败"; exit 1; }
         echo "目录删除成功"
         
-        # 如果网盘也有同名备份，询问是否一并删除
         if check_rclone_available; then
             if rclone lsf "${RCLONE_REMOTE}:${RCLONE_PATH%/}/${dir_name}" >/dev/null 2>&1; then
                 echo ""
@@ -1526,12 +1326,10 @@ delete_backup() {
 perform_restore() {
     local backup_arg="$1"
     local restore_to="${2:-$RESTORE_DIR}"
-    local _saved_password="${PASSWORD}"  # 立即保存密码，防止被意外清空
+    local _saved_password="${PASSWORD}"
     
-    # 自动判断备份位置
     local mode=$(determine_backup_location "$backup_arg")
     
-    # 检查是否是数字序号
     if echo "$backup_arg" | grep -q '^[0-9]\+$'; then
         backup_name=$(get_backup_by_index "$backup_arg")
         [ -z "$backup_name" ] && { echo "无效的序号: $backup_arg"; exit 1; }
@@ -1540,26 +1338,21 @@ perform_restore() {
         backup_name="$backup_arg"
     fi
     
-    # 创建恢复目录
     mkdir -p "$restore_to" || { echo "无法创建恢复目录: $restore_to"; exit 1; }
     
     if [ "$mode" = "yun" ]; then
-        # 检查网盘配置
         if ! check_rclone_available; then
             echo "错误: 网盘未配置，无法从网盘还原"
             exit 1
         fi
-        # 去除backup_name尾部的斜杠
         backup_name=$(echo "$backup_name" | sed 's:/$::')
 
-        # 网盘还原模式
         backup_dir="${TEMP_DIR}/${backup_name}"
         backup_prefix="${backup_dir}/${backup_name}"
         
         echo "从网盘下载备份文件: ${backup_name} (密码: 已设置)"
         mkdir -p "$backup_dir"
         
-        # 先检查本地是否已有部分文件
         if [ -d "$backup_dir" ] && [ "$(ls -1 "$backup_dir" 2>/dev/null | wc -l)" -gt 0 ]; then
             echo "发现本地已有部分文件，开始对比并下载缺失文件..."
             compare_and_download "$backup_name" "$backup_dir" || { echo "差异下载失败!"; exit 1; }
@@ -1569,7 +1362,6 @@ perform_restore() {
             --user-agent "$USER_AGENT" 2>/dev/null || { echo "下载失败!"; exit 1; }
         fi
         
-        # 检查分割文件
         if ! ls "${backup_prefix}."[0-9][0-9][0-9]"${SPLIT_SUFFIX}" >/dev/null 2>&1 && \
            [ ! -f "${backup_prefix}${SPLIT_SUFFIX}" ]; then
             backup_prefix="${backup_dir}/${backup_name}.aes"
@@ -1580,42 +1372,33 @@ perform_restore() {
             echo "检测到旧格式备份文件（含.aes）"
         fi
     else
-        # 本地还原模式
         if echo "$backup_arg" | grep -q '^[0-9]\+$'; then
             backup_dir="${BACKUP_DIR}/${backup_name}"
             backup_prefix="${backup_dir}/${backup_name}"
             
-        # 如果指定的是单文件备份，直接处理
         elif [ -f "$backup_arg" ] && echo "$backup_arg" | grep -q "${SPLIT_SUFFIX}$"; then
             local full_path="$(realpath "$backup_arg")"
             backup_dir="$(dirname "$full_path")"
             local filename="$(basename "$full_path")"
             
-            # 检查是否是分片文件（如 .001.zip, .002.zip）
             if echo "$filename" | grep -qE '\.[0-9]{3}\.zip$'; then
-                # 是分片文件，去掉 .xxx.zip 得到前缀
                 backup_prefix="${full_path%.*.*}"
                 backup_name="$(basename "$backup_prefix")"
                 echo "检测到分片备份文件: $backup_name (从 $filename)"
             else
-                # 是单文件（如 backup.zip），去掉 .zip 得到前缀
                 backup_prefix="${full_path%${SPLIT_SUFFIX}}"
                 backup_name="$(basename "$backup_prefix")"
                 echo "检测到单文件备份: $backup_name"
             fi
         
-        # 如果指定的是目录，自动查找目录内的备份前缀
         elif [ -d "$backup_arg" ]; then
             backup_dir="$backup_arg"
-            # 查找目录内第一个 .001.zip 文件来确定前缀
             local first_part=$(ls -1 "$backup_dir"/*.001${SPLIT_SUFFIX} 2>/dev/null | head -1)
             if [ -n "$first_part" ]; then
-                # 去掉 .001.zip 后缀得到前缀
                 backup_prefix="${first_part%.001${SPLIT_SUFFIX}}"
                 backup_name=$(basename "$backup_prefix")
                 echo "检测到目录输入，自动定位备份前缀: $backup_name"
             else
-                # 没有分片，检查单文件
                 local single=$(ls -1 "$backup_dir"/*${SPLIT_SUFFIX} 2>/dev/null | head -1)
                 if [ -n "$single" ]; then
                     backup_prefix="${single%${SPLIT_SUFFIX}}"
@@ -1634,7 +1417,6 @@ perform_restore() {
             fi
         fi
         
-        # 检查分割文件
         if ! ls "${backup_prefix}."[0-9][0-9][0-9]"${SPLIT_SUFFIX}" >/dev/null 2>&1 && \
            [ ! -f "${backup_prefix}${SPLIT_SUFFIX}" ]; then
             if [ "$backup_prefix" != "${backup_prefix}.aes" ]; then
@@ -1652,9 +1434,6 @@ perform_restore() {
         fi
     fi
 
-    # ============================================================
-    # 检查是否需要还原001文件头（决定是否跳过校验）
-    # ============================================================
     local backup_prefix_noext="${backup_prefix%.aes}"
     
     local file_001=""
@@ -1667,7 +1446,6 @@ perform_restore() {
             need_restore=true
         fi
     else
-        # 检查单文件情况
         local single_file=""
         [ -f "${backup_prefix_noext}${SPLIT_SUFFIX}" ] && single_file="${backup_prefix_noext}${SPLIT_SUFFIX}"
         [ -z "$single_file" ] && [ -f "${backup_prefix}${SPLIT_SUFFIX}" ] && single_file="${backup_prefix}${SPLIT_SUFFIX}"
@@ -1677,9 +1455,6 @@ perform_restore() {
         fi
     fi
 
-    # ============================================================
-    # 仅首次还原时校验（001仍是混淆状态，与生成校验和时一致）
-    # ============================================================
     if [ "$need_restore" = true ]; then
         echo "[校验] 检测到001文件仍为混淆状态，执行完整性校验..."
         verify_split_files "$backup_dir" "$backup_name" || { echo "文件校验失败，无法继续还原"; exit 1; }
@@ -1687,9 +1462,6 @@ perform_restore() {
         echo "[校验] 001文件已还原或无混淆，跳过校验"
     fi
 
-    # ============================================================
-    # 还原001文件头（仅在需要时）
-    # ============================================================
     if [ "$need_restore" = true ] && [ -n "$file_001" ] && [ -f "$file_001" ]; then
         echo "[还原] 校验通过，正在还原001文件头..."
         restore_001_header "$file_001" || {
@@ -1706,18 +1478,11 @@ perform_restore() {
         echo "[还原] 单文件头还原完成"
     fi
 
-    # ============================================================
-    # 管道模式：合并 -> 解密 -> 解压（零中间文件）
-    # 数据流: cat(分片) -> openssl(解密) -> zstd(解压) -> tar(提取)
-    # 密码通过临时文件描述符传递，绝不进入管道数据流
-    # ============================================================
     echo "正在执行 合并 -> 解密 -> 解压..."
     
-    # 确定合并源（分片文件或单文件）
     local merge_prefix="$backup_prefix"
     [ ! -f "${merge_prefix}.001${SPLIT_SUFFIX}" ] && merge_prefix="$backup_prefix_noext"
     
-    # 使用增强的安全密码文件创建（优先使用 /dev/shm 内存文件系统）
     local password_file=""
     if [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
         password_file=$(mktemp -p /dev/shm .restore_pass_XXXXXXXXXX) || {
@@ -1733,7 +1498,6 @@ perform_restore() {
         }
     fi
     
-    # 原子化写入密码并设置严格权限
     (umask 077 && printf '%s' "$_saved_password" > "$password_file") || {
         rm -f "$password_file"
         echo "错误: 写入密码文件失败"
@@ -1741,50 +1505,38 @@ perform_restore() {
         exit 1
     }
     
-    # 一条管道完成所有操作
     if ls "${merge_prefix}."[0-9][0-9][0-9]"${SPLIT_SUFFIX}" >/dev/null 2>&1; then
-        # 分片文件：先 cat 合并，再管道传递
-        # 数据流: cat(分片) -> openssl(解密) -> zstd(解压) -> tar(提取)
         cat "${merge_prefix}."[0-9][0-9][0-9]"${SPLIT_SUFFIX}" | \
         openssl enc -d -${CIPHER_ALG} -pbkdf2 -iter ${PBKDF2_ITER} \
             -pass file:"$password_file" 2>/dev/null | \
         zstd -d -q -c | \
         tar -x --warning=no-timestamp -C "$restore_to" 2>/dev/null
         
-        # 检查管道执行状态
         local pipe_status=("${PIPESTATUS[@]}")
         
-        # 立即安全销毁密码文件（多重覆写 + 删除）
         if [ -n "$password_file" ] && [ -f "$password_file" ]; then
             local pass_size=$(wc -c < "$password_file" 2>/dev/null || echo 256)
-            # 用随机数据覆写
             dd if=/dev/urandom of="$password_file" bs=1 count="$pass_size" conv=notrunc 2>/dev/null
-            # 用零覆写
             dd if=/dev/zero of="$password_file" bs=1 count="$pass_size" conv=notrunc 2>/dev/null
-            # 强制同步（仅在非 tmpfs 时有效）
             [ "${password_file#/dev/shm}" = "$password_file" ] && sync 2>/dev/null
             rm -f "$password_file"
         fi
         
-        # cat 的退出码
         if [ "${pipe_status[0]}" -ne 0 ]; then
             echo "错误: 文件合并失败!"
             _saved_password=""
             exit 1
         fi
-        # openssl 的退出码
         if [ "${pipe_status[1]}" -ne 0 ]; then
             echo "错误: 解密失败! 请检查密码是否正确。"
             _saved_password=""
             exit 1
         fi
-        # zstd 的退出码
         if [ "${pipe_status[2]}" -ne 0 ]; then
             echo "错误: zstd 解压失败!"
             _saved_password=""
             exit 1
         fi
-        # tar 的退出码
         if [ "${pipe_status[3]}" -ne 0 ]; then
             echo "错误: tar 解包失败!"
             _saved_password=""
@@ -1792,41 +1544,31 @@ perform_restore() {
         fi
         
     elif [ -f "${merge_prefix}${SPLIT_SUFFIX}" ]; then
-        # 单文件：直接解密（使用已创建的 password_file）
-        # 数据流: openssl(解密单文件) -> zstd(解压) -> tar(提取)
         openssl enc -d -${CIPHER_ALG} -pbkdf2 -iter ${PBKDF2_ITER} \
             -in "${merge_prefix}${SPLIT_SUFFIX}" -pass file:"$password_file" 2>/dev/null | \
         zstd -d -q -c | \
         tar -x --warning=no-timestamp -C "$restore_to" 2>/dev/null
         
-        # 检查管道执行状态
         local pipe_status=("${PIPESTATUS[@]}")
         
-        # 立即安全销毁密码文件（多重覆写 + 删除）
         if [ -n "$password_file" ] && [ -f "$password_file" ]; then
             local pass_size=$(wc -c < "$password_file" 2>/dev/null || echo 256)
-            # 用随机数据覆写
             dd if=/dev/urandom of="$password_file" bs=1 count="$pass_size" conv=notrunc 2>/dev/null
-            # 用零覆写
             dd if=/dev/zero of="$password_file" bs=1 count="$pass_size" conv=notrunc 2>/dev/null
-            # 强制同步（仅在非 tmpfs 时有效）
             [ "${password_file#/dev/shm}" = "$password_file" ] && sync 2>/dev/null
             rm -f "$password_file"
         fi
         
-        # openssl 的退出码
         if [ "${pipe_status[0]}" -ne 0 ]; then
             echo "错误: 解密失败! 请检查密码是否正确。"
             _saved_password=""
             exit 1
         fi
-        # zstd 的退出码
         if [ "${pipe_status[1]}" -ne 0 ]; then
             echo "错误: zstd 解压失败!"
             _saved_password=""
             exit 1
         fi
-        # tar 的退出码
         if [ "${pipe_status[2]}" -ne 0 ]; then
             echo "错误: tar 解包失败!"
             _saved_password=""
@@ -1834,7 +1576,6 @@ perform_restore() {
         fi
         
     else
-        # 找不到备份文件，清理密码文件后退出
         if [ -n "$password_file" ] && [ -f "$password_file" ]; then
             local pass_size=$(wc -c < "$password_file" 2>/dev/null || echo 256)
             dd if=/dev/urandom of="$password_file" bs=1 count="$pass_size" conv=notrunc 2>/dev/null
@@ -1849,10 +1590,8 @@ perform_restore() {
     
     echo "还原流程完成，未产生中间文件"
 
-    # 清理临时下载目录（仅网盘模式）
     [ "$mode" = "yun" ] && rm -rf "$backup_dir"
 
-    # 安全清除局部密码副本（多重覆写）
     local pass_len=${#_saved_password}
     _saved_password=$(dd if=/dev/urandom bs=1 count="$pass_len" 2>/dev/null | base64 | tr -d '\n' | head -c "$pass_len")
     _saved_password=""
@@ -1864,13 +1603,31 @@ perform_restore() {
 }
 
 # ============================================================
+# 新增函数: 无参数自动解密（检测脚本所在目录的校验文件）
+# 支持 -to 指定恢复目录
+# ============================================================
+auto_decrypt_if_checksums_exist() {
+    local restore_to="$1"
+    local script_dir
+    script_dir=$(cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) || return 1
+
+    if [ -f "$script_dir/checksums.sha256" ] || [ -f "$script_dir/checksums.md5" ]; then
+        echo "[自动解密] 检测到校验文件，无需 -r 参数，直接执行解密还原..."
+        echo "[自动解密] 备份目录: $script_dir"
+        perform_restore "$script_dir" "$restore_to"
+        exit 0
+    fi
+    return 1
+}
+
+# ============================================================
 # 主程序
 # ============================================================
 
 # 首先处理密码参数
 handle_password_option "$@"
 
-# 使用临时文件处理参数
+# 使用临时文件处理参数（保留 -to 及其值）
 args_file=$(create_secure_tempfile)
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -1889,12 +1646,34 @@ rm -f "$args_file"
 check_dependencies
 check_rclone_config
 
+# ============================================================
+# 【新增】无 -r 参数时（可能为无参数或仅 -to）：
+# 检查脚本所在目录是否存在校验文件，若存在则自动解密
+# ============================================================
+if [ $# -eq 0 ]; then
+    auto_decrypt_if_checksums_exist "$RESTORE_DIR" || true
+elif [ "$1" = "-to" ] && [ $# -ge 2 ]; then
+    # 仅指定 -to 时也视为自动解密（若目录有校验文件）
+    auto_decrypt_if_checksums_exist "$2" || true
+fi
+
 # 解析参数
 while [ $# -gt 0 ]; do
     case "$1" in
         "")
             perform_backup "$TARGET_DIR" "" "$AUTO_UPLOAD"
             exit 0
+            ;;
+        -to)
+            # 独立的 -to 参数：指定恢复路径（无 -r 时用于自动解密）
+            shift
+            [ $# -eq 0 ] && { echo "必须指定恢复路径"; show_usage; }
+            restore_to="$1"
+            shift
+            # 若脚本所在目录有校验文件则自动解密
+            auto_decrypt_if_checksums_exist "$restore_to" || true
+            echo "错误: -to 需要配合 -r 使用，或在含校验文件的备份目录中使用"
+            show_usage
             ;;
         -r)
             shift
@@ -1905,7 +1684,6 @@ while [ $# -gt 0 ]; do
             restore_arg="$1"
             shift
             
-            # 处理 -to 参数
             if [ "$1" = "-to" ]; then
                 shift
                 [ $# -eq 0 ] && { echo "必须指定恢复路径"; show_usage; }
@@ -1932,25 +1710,16 @@ while [ $# -gt 0 ]; do
                 exit 1
             fi
             
-            # ============================================================
-            # 支持通过数字序号选择备份
-            # ============================================================
             if [ $# -gt 0 ] && echo "$1" | grep -q '^[0-9]\+$'; then
-                # 参数是数字，使用序号查找备份
                 index="$1"
                 shift
-                
                 echo "通过序号 $index 查找备份..."
-                
-                # 获取备份名称
                 backup_name=$(get_backup_by_index "$index")
                 if [ -z "$backup_name" ]; then
                     echo "错误: 无效的序号: $index"
                     echo "使用 -list 查看可用备份列表"
                     exit 1
                 fi
-                
-                # 判断是本地还是网盘备份
                 if [ -d "${BACKUP_DIR}/${backup_name}" ]; then
                     dir_to_upload="${BACKUP_DIR}/${backup_name}"
                     echo "找到本地备份: $dir_to_upload"
@@ -1960,20 +1729,16 @@ while [ $# -gt 0 ]; do
                     exit 1
                 fi
             elif [ $# -gt 0 ] && [ -d "$1" ]; then
-                # 参数是有效的目录路径
                 dir_to_upload="$1"
                 shift
                 echo "使用指定目录: $dir_to_upload"
             else
-                # 没有指定或无效，自动查找最新备份
                 if [ $# -gt 0 ]; then
                     echo "警告: '$1' 不是有效的目录或数字序号"
                     shift
                 fi
                 echo "未指定有效参数，自动查找最新本地备份..."
-                
                 latest_backup=$(find "$BACKUP_DIR" -maxdepth 1 -type d -name "${BACKUP_PREFIX}*" | grep -v "$TEMP_DIR" | sort -r | head -n 1)
-                
                 if [ -z "$latest_backup" ]; then
                     echo "错误: 找不到可用的备份目录"
                     echo ""
@@ -1992,9 +1757,6 @@ while [ $# -gt 0 ]; do
                 echo "找到最新备份: $dir_to_upload"
             fi
             
-            # ============================================================
-            # 验证并上传
-            # ============================================================
             if [ ! -d "$dir_to_upload" ]; then
                 echo "错误: 备份目录不存在: $dir_to_upload"
                 exit 1
@@ -2003,20 +1765,17 @@ while [ $# -gt 0 ]; do
             backup_name=$(basename "$dir_to_upload")
             echo "[$(date +'%Y-%m-%d %H:%M:%S')] 开始上传备份: $backup_name"
             
-            # 检查目录是否为空
             if [ -z "$(ls -A "$dir_to_upload" 2>/dev/null)" ]; then
                 echo "错误: 备份目录为空: $dir_to_upload"
                 exit 1
             fi
             
-            # 显示目录内容概览
             echo "目录内容:"
             ls -lh "$dir_to_upload" | head -10
             if [ "$(ls -1 "$dir_to_upload" | wc -l)" -gt 10 ]; then
                 echo "... 还有 $(($(ls -1 "$dir_to_upload" | wc -l) - 10)) 个文件"
             fi
             
-            # 上传到网盘
             echo "正在上传到网盘..."
             if rclone mkdir "${RCLONE_REMOTE}:${RCLONE_PATH%/}/${backup_name}" 2>/dev/null; then
                 echo "创建远程目录成功"
@@ -2047,7 +1806,6 @@ while [ $# -gt 0 ]; do
             upload_after_backup="false"
             custom_backup_dir=""
             
-            # 处理 -to 和 -up 参数
             while [ $# -gt 0 ]; do
                 case "$1" in
                     -to)
@@ -2066,7 +1824,6 @@ while [ $# -gt 0 ]; do
                 esac
             done
             
-            # 如果指定了输出目录，临时覆盖 BACKUP_DIR
             if [ -n "$custom_backup_dir" ]; then
                 ORIG_BACKUP_DIR="$BACKUP_DIR"
                 BACKUP_DIR="$custom_backup_dir"
